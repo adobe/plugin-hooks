@@ -32,6 +32,7 @@ import type { YogaLogger, Plugin, YogaInitialContext } from 'graphql-yoga';
 import { MeshPlugin } from '@graphql-mesh/types';
 import { GraphQLResolveInfo } from 'graphql';
 import getAfterSourceHookHandler from './handleAfterSourceHooks';
+import { isIntrospectionQuery } from './isIntrospectionQuery';
 
 // Export types for developer experience working w/ plugins
 export type { HookFunction, HookFunctionPayload, HookResponse, HookStatus } from './types';
@@ -49,13 +50,16 @@ type GraphQLResolveInfoWithSourceName = GraphQLResolveInfo & {
 	sourceName: string;
 };
 
-type HooksPlugin = Plugin<YogaInitialContext, Record<string, unknown>, UserContext> &
-	MeshPlugin<UserContext>;
+const introspectionOperation = Symbol('introspectionOperation');
+
+type HooksContext = UserContext & { [introspectionOperation]?: boolean };
+
+type HooksPlugin = Plugin<YogaInitialContext, Record<string, unknown>, HooksContext> &
+	MeshPlugin<HooksContext>;
 
 export default async function hooksPlugin(config: PluginConfig): Promise<HooksPlugin> {
 	try {
 		const { beforeAll, afterAll, beforeSource, afterSource, baseDir, logger } = config;
-		let isIntrospectionQuery = false;
 
 		// Check if any hooks are configured
 		const hasAnyHooks = beforeAll || afterAll || beforeSource || afterSource;
@@ -81,20 +85,15 @@ export default async function hooksPlugin(config: PluginConfig): Promise<HooksPl
 				const { document, contextValue: context, operationName } = args;
 				const { params, request } = context || {};
 
-				// Ignore introspection queries
-				const query = args.contextValue?.params?.query;
-				isIntrospectionQuery =
-					(operationName && operationName === 'IntrospectionQuery') ||
-					(query && query.includes('query IntrospectionQuery'));
-				if (isIntrospectionQuery) {
-					isIntrospectionQuery = true;
-					return {};
-				}
-
-				// Make the operation document available in the user context
+				const introspection = isIntrospectionQuery(document, operationName);
 				extendContext({
 					document,
+					[introspectionOperation]: introspection,
 				});
+
+				if (introspection) {
+					return {};
+				}
 
 				const headers = Object.fromEntries(request.headers.entries());
 				let body = {};
@@ -190,7 +189,7 @@ export default async function hooksPlugin(config: PluginConfig): Promise<HooksPl
 				}
 
 				// Ignore introspection queries
-				if (isIntrospectionQuery) {
+				if (context?.[introspectionOperation]) {
 					return;
 				}
 
