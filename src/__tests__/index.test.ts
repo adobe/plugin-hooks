@@ -11,7 +11,7 @@ governing permissions and limitations under the License.
 */
 
 import { TypedExecutionArgs } from '@envelop/core';
-import { createYoga, YogaServer, YogaInitialContext } from 'graphql-yoga';
+import { createSchema, createYoga, YogaServer, YogaInitialContext } from 'graphql-yoga';
 import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import {
@@ -88,6 +88,62 @@ describe('hooksPlugin', () => {
 		);
 		expect(mockHook).toHaveBeenCalledTimes(0);
 	});
+	test.each([
+		['query IntrospectionQuery { hello }', 'IntrospectionQuery'],
+		['query IntrospectionQuerySuffix { hello }', 'IntrospectionQuerySuffix'],
+		['query TestQuery { __schema { queryType { name } } hello }', 'TestQuery'],
+		[
+			'query TestQuery { ...Fields } fragment Fields on Query { __type(name: "Query") { name } hello }',
+			'TestQuery',
+		],
+		[
+			'query Schema { __schema { queryType { name } } } query IntrospectionQuery { hello }',
+			'IntrospectionQuery',
+		],
+		['# query IntrospectionQuery\nquery TestQuery { hello }', 'TestQuery'],
+	])('should enforce blocking hooks for application queries: %s', async (query, operationName) => {
+		mockHook.mockReturnValue(mockErrorResponse);
+		const response = await testFetch(yogaServer, query, operationName);
+		expect(mockHook).toHaveBeenCalledTimes(1);
+		expect(response.data).toBeUndefined();
+		expect(response.errors?.[0].message).toBe(mockErrorResponse.message);
+	});
+	test.each([
+		'query TestQuery { __schema { queryType { name } } }',
+		'query TestQuery { schema: __schema { queryType { name } } }',
+		'query TestQuery { ...Fields } fragment Fields on Query { __type(name: "Query") { name } }',
+	])('should skip hooks for introspection regardless of operation name: %s', async query => {
+		const response = await testFetch(yogaServer, query);
+		expect(response.errors).toBeUndefined();
+		expect(mockHook).not.toHaveBeenCalled();
+	});
+	test.each([
+		['mutation IntrospectionQuery { login }', 'IntrospectionQuery'],
+		['# query IntrospectionQuery\nmutation Login { login }', 'Login'],
+	])(
+		'should enforce hooks for mutations disguised as introspection: %s',
+		async (query, operationName) => {
+			const login = vi.fn(() => 'token');
+			yogaServer = createYoga<YogaInitialContext, UserContext>({
+				schema: createSchema({
+					typeDefs: 'type Query { hello: String } type Mutation { login: String }',
+					resolvers: { Mutation: { login } },
+				}),
+				plugins: [
+					await hooksPlugin({
+						baseDir: '',
+						logger: mockLogger,
+						beforeAll: { blocking: true, module: mockModule, fn: 'mockHook' },
+					}),
+				],
+			});
+			mockHook.mockReturnValue(mockErrorResponse);
+			const response = await testFetch(yogaServer, query, operationName);
+			expect(mockHook).toHaveBeenCalledTimes(1);
+			expect(login).not.toHaveBeenCalled();
+			expect(response.errors?.[0].message).toBe(mockErrorResponse.message);
+		},
+	);
 	test('should have access to expected context/payload', async () => {
 		mockHook.mockImplementationOnce(() => mockSuccessResponse);
 		expect(mockHook).toHaveBeenCalledTimes(0);
@@ -190,6 +246,99 @@ describe('hooksPlugin', () => {
 		expect(plugin.onFetch).toBeDefined();
 		expect(typeof plugin.onFetch).toBe('function');
 	});
+
+	test.each(['TestQuery', 'IntrospectionQuery'])(
+		'should isolate all hooks from concurrent introspection for %s',
+		async operationName => {
+			const afterAllHook = vi.fn<HookFunction>().mockReturnValue(mockSuccessResponse);
+			mockHook.mockReturnValue(mockSuccessResponse);
+			mockBeforeSourceHook.mockReturnValue(mockSuccessResponse);
+			mockAfterSourceHook.mockReturnValue(mockSuccessResponse);
+			const plugin = await hooksPlugin({
+				baseDir: '',
+				logger: mockLogger,
+				beforeAll: { blocking: true, module: mockModule, fn: 'mockHook' },
+				afterAll: {
+					blocking: true,
+					module: { afterAllHook },
+					fn: 'afterAllHook',
+				},
+				beforeSource: {
+					testSource: [
+						{ blocking: true, module: { mockBeforeSourceHook }, fn: 'mockBeforeSourceHook' },
+					],
+				},
+				afterSource: {
+					testSource: [
+						{ blocking: true, module: { mockAfterSourceHook }, fn: 'mockAfterSourceHook' },
+					],
+				},
+			});
+			const onFetch = plugin.onFetch;
+			if (!onFetch) {
+				throw new Error('Expected source hooks to be configured');
+			}
+			let release = () => {};
+			let entered = () => {};
+			const paused = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			const started = new Promise<void>(resolve => {
+				entered = resolve;
+			});
+			yogaServer = createYoga<YogaInitialContext, UserContext>({
+				plugins: [plugin],
+				schema: createSchema<UserContext>({
+					typeDefs: 'type Query { hello: String }',
+					resolvers: {
+						Query: {
+							hello: async (_root, _args, context, info) => {
+								entered();
+								await paused;
+								const done = await onFetch({
+									url: 'https://example.test/graphql',
+									options: { method: 'POST' },
+									context,
+									info: Object.assign(info, { sourceName: 'testSource' }),
+									fetchFn: async () => new Response('{}'),
+									setFetchFn: vi.fn(),
+								});
+								if (done) {
+									await done({ response: new Response('{}'), setResponse: vi.fn() });
+								}
+								return 'world';
+							},
+						},
+					},
+				}),
+			});
+
+			const application = testFetch(
+				yogaServer,
+				'query ' + operationName + ' { hello }',
+				operationName,
+			);
+			try {
+				await started;
+				const introspection = await testFetch(
+					yogaServer,
+					'query Schema { __schema { queryType { name } } }',
+					'Schema',
+				);
+				expect(introspection.errors).toBeUndefined();
+				expect(afterAllHook).not.toHaveBeenCalled();
+			} finally {
+				release();
+			}
+			const response = await application;
+			expect(response.errors).toBeUndefined();
+			expect(response.data).toEqual({ hello: 'world' });
+			expect(mockHook).toHaveBeenCalledTimes(1);
+			expect(mockBeforeSourceHook).toHaveBeenCalledTimes(1);
+			expect(mockAfterSourceHook).toHaveBeenCalledTimes(1);
+			expect(afterAllHook).toHaveBeenCalledTimes(1);
+		},
+	);
 });
 
 describe('hooksPlugin with afterAll', () => {
