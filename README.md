@@ -93,16 +93,12 @@ interface HookResponse {
 
 ### Introspection Queries
 
-All four hook types (`beforeAll`, `beforeSource`, `afterSource`, `afterAll`) run only for
-operations that are not pure introspection. An operation is treated as pure introspection
-when its selected root fields are exclusively `__schema` or `__type`, including fields
-reached through aliases, inline fragments, or named fragments. This is determined from the
-operation's actual selection set, not from its name, inline comments, or string literals, and
-the decision is made independently for each request.
+Hooks run for every operation, including introspection queries (`__schema` / `__type`). A
+blocking `beforeAll` hook that enforces authentication therefore also applies to clients that
+load the schema, such as GraphiQL or code generators; those clients must send the same
+credentials as any other request.
 
-If your hooks enforce access control—such as an IP allowlist or authentication check—and that
-control must also apply to introspection requests, disable introspection on the GraphQL
-endpoint rather than relying on this exemption.
+To prevent the schema from being read at all, disable introspection on the GraphQL endpoint.
 
 ### BeforeAll Hook
 
