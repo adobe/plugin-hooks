@@ -32,7 +32,6 @@ import type { YogaLogger, Plugin, YogaInitialContext } from 'graphql-yoga';
 import { MeshPlugin } from '@graphql-mesh/types';
 import { GraphQLResolveInfo } from 'graphql';
 import getAfterSourceHookHandler from './handleAfterSourceHooks';
-import { isIntrospectionQuery } from './isIntrospectionQuery';
 
 // Export types for developer experience working w/ plugins
 export type { HookFunction, HookFunctionPayload, HookResponse, HookStatus } from './types';
@@ -50,12 +49,8 @@ type GraphQLResolveInfoWithSourceName = GraphQLResolveInfo & {
 	sourceName: string;
 };
 
-const introspectionOperation = Symbol('introspectionOperation');
-
-type HooksContext = UserContext & { [introspectionOperation]?: boolean };
-
-type HooksPlugin = Plugin<YogaInitialContext, Record<string, unknown>, HooksContext> &
-	MeshPlugin<HooksContext>;
+type HooksPlugin = Plugin<YogaInitialContext, Record<string, unknown>, UserContext> &
+	MeshPlugin<UserContext>;
 
 export default async function hooksPlugin(config: PluginConfig): Promise<HooksPlugin> {
 	try {
@@ -82,18 +77,13 @@ export default async function hooksPlugin(config: PluginConfig): Promise<HooksPl
 			: null;
 		return {
 			async onExecute({ args, setResultAndStopExecution, extendContext }) {
-				const { document, contextValue: context, operationName } = args;
+				const { document, contextValue: context } = args;
 				const { params, request } = context || {};
 
-				const introspection = isIntrospectionQuery(document, operationName);
+				// Make the operation document available in the user context
 				extendContext({
 					document,
-					[introspectionOperation]: introspection,
 				});
-
-				if (introspection) {
-					return {};
-				}
 
 				const headers = Object.fromEntries(request.headers.entries());
 				let body = {};
@@ -185,11 +175,6 @@ export default async function hooksPlugin(config: PluginConfig): Promise<HooksPl
 			async onFetch({ info, options, context }) {
 				// Ignore situations where info is not defined (schema generation) or when not configured
 				if (!info || (!config.afterSource && !config.beforeSource)) {
-					return;
-				}
-
-				// Ignore introspection queries
-				if (context?.[introspectionOperation]) {
 					return;
 				}
 
