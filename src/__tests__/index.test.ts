@@ -79,15 +79,24 @@ describe('hooksPlugin', () => {
 		await testFetch(yogaServer, mockQuery);
 		expect(mockHook).toHaveBeenCalledTimes(0);
 	});
-	test('should skip introspection queries', async () => {
-		expect(mockHook).toHaveBeenCalledTimes(0);
-		await testFetch(
-			yogaServer,
-			'query IntrospectionQuery { __schema { types { name } } }',
-			'IntrospectionQuery',
-		);
-		expect(mockHook).toHaveBeenCalledTimes(0);
-	});
+	test.each([
+		['query IntrospectionQuery { __schema { types { name } } }', 'IntrospectionQuery'],
+		['query Schema { __schema { queryType { name } } }', 'Schema'],
+		['query TestQuery { schema: __schema { queryType { name } } }', 'TestQuery'],
+		[
+			'query TestQuery { ...Fields } fragment Fields on Query { __type(name: "Query") { name } }',
+			'TestQuery',
+		],
+	])(
+		'should enforce blocking hooks for introspection queries: %s',
+		async (query, operationName) => {
+			mockHook.mockReturnValue(mockErrorResponse);
+			const response = await testFetch(yogaServer, query, operationName);
+			expect(mockHook).toHaveBeenCalledTimes(1);
+			expect(response.data).toBeUndefined();
+			expect(response.errors?.[0].message).toBe(mockErrorResponse.message);
+		},
+	);
 	test.each([
 		['query IntrospectionQuery { hello }', 'IntrospectionQuery'],
 		['query IntrospectionQuerySuffix { hello }', 'IntrospectionQuerySuffix'],
@@ -107,15 +116,6 @@ describe('hooksPlugin', () => {
 		expect(mockHook).toHaveBeenCalledTimes(1);
 		expect(response.data).toBeUndefined();
 		expect(response.errors?.[0].message).toBe(mockErrorResponse.message);
-	});
-	test.each([
-		'query TestQuery { __schema { queryType { name } } }',
-		'query TestQuery { schema: __schema { queryType { name } } }',
-		'query TestQuery { ...Fields } fragment Fields on Query { __type(name: "Query") { name } }',
-	])('should skip hooks for introspection regardless of operation name: %s', async query => {
-		const response = await testFetch(yogaServer, query);
-		expect(response.errors).toBeUndefined();
-		expect(mockHook).not.toHaveBeenCalled();
 	});
 	test.each([
 		['mutation IntrospectionQuery { login }', 'IntrospectionQuery'],
@@ -248,7 +248,7 @@ describe('hooksPlugin', () => {
 	});
 
 	test.each(['TestQuery', 'IntrospectionQuery'])(
-		'should isolate all hooks from concurrent introspection for %s',
+		'should run all hooks for concurrent application and introspection requests: %s',
 		async operationName => {
 			const afterAllHook = vi.fn<HookFunction>().mockReturnValue(mockSuccessResponse);
 			mockHook.mockReturnValue(mockSuccessResponse);
@@ -322,21 +322,21 @@ describe('hooksPlugin', () => {
 				await started;
 				const introspection = await testFetch(
 					yogaServer,
-					'query Schema { __schema { queryType { name } } }',
-					'Schema',
+					'query IntrospectionQuery { __schema { queryType { name } } }',
+					'IntrospectionQuery',
 				);
 				expect(introspection.errors).toBeUndefined();
-				expect(afterAllHook).not.toHaveBeenCalled();
+				expect(afterAllHook).toHaveBeenCalledTimes(1);
 			} finally {
 				release();
 			}
 			const response = await application;
 			expect(response.errors).toBeUndefined();
 			expect(response.data).toEqual({ hello: 'world' });
-			expect(mockHook).toHaveBeenCalledTimes(1);
+			expect(mockHook).toHaveBeenCalledTimes(2);
 			expect(mockBeforeSourceHook).toHaveBeenCalledTimes(1);
 			expect(mockAfterSourceHook).toHaveBeenCalledTimes(1);
-			expect(afterAllHook).toHaveBeenCalledTimes(1);
+			expect(afterAllHook).toHaveBeenCalledTimes(2);
 		},
 	);
 });
